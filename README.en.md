@@ -4,12 +4,20 @@
 
 [Русский](README.md) · **English** · [Release](https://github.com/bethings/hcdesk/releases/tag/v1.0.0-beta.1)
 
-HC Desk opens standard VeraCrypt file containers on RED OS 7.3. Select a file and enter the volume password. HC Desk asks UDisks2 to mount it under the current desktop user's permissions. If local policy denies the operation, the app reports an error without asking for an administrator password.
+**HC Desk lets employees open documents in VeraCrypt file containers on RED OS 7.3 without sudo privileges or an administrator password.** They only need the password for the container.
 
 **[Download the x86_64 installer](https://github.com/bethings/hcdesk/releases/download/v1.0.0-beta.1/hcdesk-1.26.31-6.el7.x86_64.rpm)** · [Complete source ZIP](https://github.com/bethings/hcdesk/archive/refs/tags/v1.0.0-beta.1.zip) · [Source RPM](https://github.com/bethings/hcdesk/releases/download/v1.0.0-beta.1/hcdesk-1.26.31-6.el7.src.rpm) · [SHA-256](https://github.com/bethings/hcdesk/releases/download/v1.0.0-beta.1/SHA256SUMS)
 
 > [!WARNING]
 > Use only standard volumes with the default PIM and a UTF-8 password. **Never open an outer volume containing a hidden volume.** Writes can destroy the hidden data because this build lacks hidden-volume protection. Test on a backup copy first.
+
+## Why HC Desk exists
+
+An employee opens an encrypted container of work documents every morning on a domain-managed computer. They know the volume password, but VeraCrypt may also ask for an administrator password to mount it. That second prompt can turn a routine task into a daily call to IT.
+
+With HC Desk, an administrator installs the RPM once. Employees then select the container, enter its password, work with their files and dismount the volume themselves. IT can keep the root password private and leave employees on standard accounts.
+
+HC Desk asks the system UDisks2 service to mount the volume. UDisks2 checks the permissions of the current local session. If policy denies the operation, HC Desk reports the denial without prompting for administrator credentials.
 
 ## Install
 
