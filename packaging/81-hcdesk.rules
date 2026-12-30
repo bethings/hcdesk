@@ -1,0 +1,9 @@
+# Before unlock, UDisks calls an otherwise unidentified file image
+# crypto_unknown. Do not let GVfs race the application's password dialog.
+# Exclude partitions, images with known signatures and sliced mappings.
+SUBSYSTEM=="block", KERNEL=="loop[0-9]*", ENV{DEVTYPE}=="disk", TEST=="loop/backing_file", ATTR{loop/partscan}=="0", ATTR{loop/offset}=="0", ATTR{loop/sizelimit}=="0", ENV{ID_FS_TYPE}!="?*", ENV{ID_FS_USAGE}!="?*", ENV{ID_PART_TABLE_TYPE}!="?*", ENV{UDISKS_IGNORE}="1"
+
+# Let the application mount UDisks TCRYPT file mappings after Unlock returns.
+# Otherwise GVfs can ask for filesystem-mount-system before ownership is recorded.
+# Match the decrypted mapping only, with a file-backed loop as its parent.
+SUBSYSTEM=="block", KERNEL=="dm-[0-9]*", ENV{DM_UUID}=="CRYPT-TCRYPT-tcrypt-[0-9]*", TEST=="slaves/*/loop/backing_file", ENV{UDISKS_IGNORE}="1"

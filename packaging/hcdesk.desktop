@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=HC Desk
+Name[ru]=Контейнеры (HC Desk)
+Comment=Manually mount a standard VeraCrypt file container
+Comment[ru]=Подключить обычный файловый контейнер VeraCrypt
+Exec=/usr/bin/hcdesk %f
+TryExec=/usr/bin/hcdesk
+Icon=hcdesk
+Terminal=false
+Categories=System;Security;
+StartupNotify=true

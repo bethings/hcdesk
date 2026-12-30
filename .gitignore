@@ -1,0 +1,9 @@
+/dist/
+/.build/
+*.rpm
+*.hc
+*.tc
+*.key
+*.log
+.env
+__pycache__/

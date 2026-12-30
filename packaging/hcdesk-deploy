@@ -1,0 +1,69 @@
+#!/bin/bash
+# Called by RPM. Never evaluate profile paths or desktop settings as root.
+set -eu
+export PATH=/usr/sbin:/usr/bin
+export LC_ALL=C
+config=/etc/udisks2/tcrypt.conf
+template=/usr/share/hcdesk/tcrypt.conf
+changed=no
+
+refresh_users() {
+    local sid uid rest kind seen=" "
+    while read -r sid uid rest; do
+        [[ $sid =~ ^[a-zA-Z0-9_]+$ && $uid =~ ^[1-9][0-9]*$ ]] || continue
+        [[ $seen != *" $uid "* && -S /run/user/$uid/bus ]] || continue
+        kind=$(loginctl show-session "$sid" -p Type --value) || continue
+        [[ $kind == x11 || $kind == wayland ]] || continue
+        [[ $(loginctl show-session "$sid" -p Remote --value) == no ]] || continue
+        [[ $(loginctl show-session "$sid" -p State --value) =~ ^(active|online)$ ]] || continue
+        seen+="$uid "
+        # Connect as the numeric UID, then run in its own user manager, with
+        # the user's normal home, groups, session bus and SELinux context.
+        systemd-run --quiet --collect --wait --no-ask-password --uid="$uid" \
+            -p RuntimeMaxSec=20s -E XDG_RUNTIME_DIR="/run/user/$uid" \
+            -E DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            /usr/bin/systemd-run --user --quiet --collect --wait --no-ask-password \
+            -p RuntimeMaxSec=15s /usr/libexec/hcdesk-shortcut "$@" ||
+            echo "HC Desk: could not refresh the desktop for UID $uid" >&2
+    done < <(loginctl list-sessions --no-legend --no-pager)
+}
+
+case "$1" in
+    install)
+        if [[ ! -e $config && ! -L $config ]]; then
+            ln -sT "$template" "$config"
+            changed=yes
+        fi
+        [[ -f $config ]] || { echo "HC Desk: check $config" >&2; exit 1; }
+        ;;
+    remove)
+        if [[ $(readlink "$config" || true) == "$template" ]]; then
+            unlink "$config"
+            changed=yes
+        fi
+        ;;
+    *) exit 2 ;;
+esac
+
+# Disk images and offline installations pick up the files at boot.
+[[ -d /run/systemd/system ]] || exit 0
+if [[ $1 == install ]]; then
+    udevadm control --reload-rules || echo 'HC Desk: udev reload failed' >&2
+fi
+if [[ $changed == yes ]] && systemctl is-active --quiet udisks2.service; then
+    # UDisks 2.9.3 reads the TCRYPT switch only at startup. Never interrupt
+    # an outstanding UDisks job if the package is deployed during disk work.
+    restarted=no
+    for attempt in 1 2 3 4; do
+        if objects=$(busctl --system --no-pager --list tree org.freedesktop.UDisks2) &&
+                [[ $objects != *'/org/freedesktop/UDisks2/jobs/'* ]]; then
+            systemctl try-restart udisks2.service && restarted=yes
+            break
+        fi
+        sleep 1
+    done
+    if [[ $restarted != yes ]]; then
+        echo 'HC Desk: UDisks is busy or unavailable. The change takes effect on its next start.' >&2
+    fi
+fi
+if [[ $1 == install ]]; then refresh_users; else refresh_users --remove; fi

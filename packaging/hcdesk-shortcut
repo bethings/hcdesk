@@ -1,0 +1,74 @@
+#!/usr/bin/python3 -I
+"""Install a launcher in the calling user's XDG desktop. Never mount anything."""
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+
+def desktop_dir(remove):
+    # xdg-user-dirs-update may still be starting on the first login.
+    config = Path(GLib.get_user_config_dir()) / "user-dirs.dirs"
+    if not remove:
+        for _ in range(12):
+            if config.is_file():
+                break
+            time.sleep(0.25)
+    home = Path.home()
+    folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP)
+    desktop = Path(folder) if folder else home / "Desktop"
+    if not config.is_file() and not desktop.exists() and (home / "Рабочий стол").is_dir():
+        desktop = home / "Рабочий стол"
+    # XDG_DESKTOP_DIR="$HOME/" explicitly disables the desktop directory.
+    if not desktop.is_absolute() or desktop.resolve() == home.resolve():
+        return None
+    if not remove and not desktop.exists() and desktop.parent == home:
+        desktop.mkdir(mode=0o700, exist_ok=True)
+    return desktop if desktop.is_dir() else None
+
+
+def sync(remove):
+    if os.getuid() == 0 or os.getuid() != os.geteuid():
+        return
+    desktop = desktop_dir(remove)
+    if desktop is None:
+        return
+    path = desktop / "hcdesk.desktop"
+    source = Path("/usr/share/applications/hcdesk.desktop")
+    data = source.read_bytes().rstrip() + b"\nX-HCDesk-Managed=true\n"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if remove:
+            return
+        # Exclusive creation also rejects dangling symlinks.
+        with path.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o755)
+    else:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_size != len(data)
+                or path.read_bytes() != data):
+            return
+        if remove:
+            path.unlink()
+            return
+        if not info.st_mode & stat.S_IXUSR:
+            return
+    # Nemo and other GIO desktops use per-user GVfs metadata for launchers.
+    item = Gio.File.new_for_path(str(path))
+    flags = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS
+    if item.query_info("metadata::trusted", flags, None).get_attribute_string("metadata::trusted") != "true":
+        item.set_attribute_string("metadata::trusted", "true", flags, None)
+
+
+if __name__ == "__main__":
+    try:
+        sync(sys.argv[1:] == ["--remove"])
+    except (OSError, GLib.Error, RuntimeError) as error:
+        print("HC Desk launcher:", error, file=sys.stderr)
+        sys.exit(1)

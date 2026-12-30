@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>HC Desk</title>
+  <defs>
+    <linearGradient id="frame" x2=".8" y2="1">
+      <stop stop-color="#487799"/><stop offset="1" stop-color="#112944"/>
+    </linearGradient>
+    <linearGradient id="door" x2=".65" y2="1">
+      <stop stop-color="#173854"/><stop offset="1" stop-color="#091f37"/>
+    </linearGradient>
+    <linearGradient id="ring" x2="0" y2="1">
+      <stop stop-color="#a1fff1"/><stop offset="1" stop-color="#22c6bc"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="10" width="118" height="115" rx="26" fill="#061a2c"/>
+  <rect x="5" y="4" width="118" height="115" rx="26" fill="url(#frame)"/>
+  <rect x="14" y="13" width="100" height="97" rx="18" fill="url(#door)" stroke="#7097ae" stroke-width="2"/>
+  <path d="M13 38v10m0 27v10" stroke="#b6d2e3" stroke-width="9" stroke-linecap="round"/>
+  <path d="M89 39a31 31 0 1 0 0 45" stroke="url(#ring)" stroke-width="10" stroke-linecap="round" fill="none"/>
+  <path d="M55 51v21m20-21v21M55 61.5h20" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="97" cy="61.5" r="5" fill="#ffb44c"/>
+</svg>

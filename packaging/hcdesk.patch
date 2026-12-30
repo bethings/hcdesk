@@ -1,0 +1,819 @@
+--- a/src/Core/Core.make
++++ b/src/Core/Core.make
+@@ -1,3 +1,4 @@
++# HC Desk: modified for unprivileged user sessions on Linux.
+ #
+ # Derived from source code of TrueCrypt 7.1a, which is
+ # Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -19,6 +20,7 @@
+ OBJS += MountOptions.o
+ OBJS += RandomNumberGenerator.o
+ OBJS += VolumeCreator.o
++OBJS += Unix/Linux/SessionMount.o
+ OBJS += Unix/CoreService.o
+ OBJS += Unix/CoreServiceRequest.o
+ OBJS += Unix/CoreServiceResponse.o
+--- a/src/Core/Unix/CoreService.cpp
++++ b/src/Core/Unix/CoreService.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -1486,100 +1487,8 @@
+ 		request.AllowInsecureMount = Core->GetAllowInsecureMount();
+ 		finally_do_arg (string *, &request.AdminPassword, { StringConverter::Erase (*finally_arg); });
+ 
+-		if (request.RequiresElevation())
+-		{
+-			request.ElevateUserPrivileges = true;
+-			request.FastElevation = !ElevatedServiceAvailable;
+-			
+-			while (!ElevatedServiceAvailable)
+-			{
+-				// Check before authentication, but allow reuse of an elevated service.
+-				CheckPrivilegeElevationAllowed ();
+-
+-				//	Test if the user has an active privilege helper session.
+-				bool authCheckDone = false;
+-				bool passwordCollected = false;
+-				PrivilegeHelper privilegeHelper = FindPrivilegeHelper ();
+-				if (!Core->GetUseDummySudoPassword ())
+-				{
+-					// We are using -n to avoid prompting the user for a password.
+-					// We are redirecting stderr to stdout and discarding both to avoid any output.
+-					// This approach also works on newer macOS versions (12.0 and later).
+-					std::string popenCommand = BuildPrivilegeHelperAuthCheckCommand (privilegeHelper);
+-					FILE* pipe = popen(popenCommand.c_str(), "r");
+-					if (pipe)
+-					{
+-						// We only care about the exit code
+-						char buf[128];
+-						while (!feof(pipe))
+-						{
+-							if (fgets(buf, sizeof(buf), pipe) == NULL)
+-								break;
+-						}
+-						int status = pclose(pipe);
+-						pipe = NULL;
+-
+-						authCheckDone = true;
+-
+-						// If exit code != 0, user does NOT have an active session => request password
+-						if (status != 0)
+-						{
+-							(*AdminPasswordCallback)(request.AdminPassword);
+-							passwordCollected = true;
+-						}
+-					}
+-
+-					if (authCheckDone)
+-					{
+-						//	Set to false to force the 'WarningEvent' to be raised in case of and elevation exception.
+-						request.FastElevation = false;
+-					}
+-				}
+-			
+-				try
+-				{
+-					request.Serialize (ServiceInputStream);
+-
+-					unique_ptr <Serializable> response (GetResponseObject (&IsInitialResponseType <T>));
+-					if (dynamic_cast <ElevatedServiceStartedResponse *> (response.get()) != nullptr)
+-					{
+-						// The elevated channel is usable even if the forwarded request fails.
+-						// Any later failure must be propagated as the real error rather than
+-						// triggering another administrator-password prompt.
+-						ElevatedServiceAvailable = true;
+-						return GetResponse <T> ();
+-					}
+-
+-					if (dynamic_cast <T *> (response.get()) == nullptr)
+-						throw ParameterIncorrect (SRC_POS);
+-
+-					ElevatedServiceAvailable = true;
+-					return unique_ptr <T> (dynamic_cast <T *> (response.release()));
+-				}
+-				catch (ElevationFailed &e)
+-				{
+-					if (ElevatedServiceAvailable)
+-						throw;
+-
+-					if (!request.FastElevation)
+-					{
+-						ExceptionEventArgs args (e);
+-						Core->WarningEvent.Raise (args);
+-					}
+-
+-					request.FastElevation = false;
+-
+-					// doas persist is tty/session scoped. If a no-password
+-					// attempt cannot reuse the caller tty, it may still fail
+-					// and require a password retry on the authentication PTY.
+-					if (!authCheckDone || (privilegeHelper.IsDoas() && !passwordCollected))
+-					{
+-						(*AdminPasswordCallback) (request.AdminPassword);
+-						passwordCollected = true;
+-					}
+-				}
+-			}
+-		}
++        if (request.RequiresElevation())
++            throw ExecutedProcessFailed (SRC_POS, "hcdesk", 1, "This operation is disabled in the user edition.");
+ 
+ 		request.Serialize (ServiceInputStream);
+ 		return GetResponse <T>();
+--- a/src/Core/Unix/CoreServiceProxy.h
++++ b/src/Core/Unix/CoreServiceProxy.h
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -14,6 +15,7 @@
+ #define TC_HEADER_Core_Windows_CoreServiceProxy
+ 
+ #include "CoreService.h"
++#include "Linux/SessionMount.h"
+ #include "Volume/VolumePasswordCache.h"
+ 
+ namespace VeraCrypt
+@@ -47,7 +49,8 @@
+ 
+ 		virtual shared_ptr <VolumeInfo> DismountVolume (shared_ptr <VolumeInfo> mountedVolume, bool ignoreOpenFiles = false, bool syncVolumeInfo = false)
+ 		{
+-			shared_ptr <VolumeInfo> dismountedVolumeInfo = CoreService::RequestDismountVolume (mountedVolume, ignoreOpenFiles, syncVolumeInfo);
++			SessionMount::Dismount (*mountedVolume);
++			auto dismountedVolumeInfo = mountedVolume;
+ 
+ 			VolumeEventArgs eventArgs (dismountedVolumeInfo);
+ 			T::VolumeDismountedEvent.Raise (eventArgs);
+@@ -90,89 +93,7 @@
+ 
+ 		virtual shared_ptr <VolumeInfo> MountVolume (MountOptions &options)
+ 		{
+-			shared_ptr <VolumeInfo> mountedVolume;
+-			const bool useCachedPasswords = !VolumePasswordCache::IsEmpty()
+-				&& (!options.Password || options.Password->IsEmpty())
+-				&& (!options.Keyfiles || options.Keyfiles->empty());
+-			MountOptions newOptions = options;
+-
+-			// Resolve keyfiles in the application process, also when the outer password
+-			// is cached. Token access must not initialize PC/SC in the core service
+-			// before it forks FUSE.
+-			if (!useCachedPasswords)
+-				newOptions.Password = Keyfile::ApplyListToPassword (options.Keyfiles, options.Password, options.EMVSupportEnabled);
+-			if (newOptions.Keyfiles)
+-				newOptions.Keyfiles->clear();
+-
+-			if (options.Protection == VolumeProtection::HiddenVolumeReadOnly)
+-				newOptions.ProtectionPassword = Keyfile::ApplyListToPassword (options.ProtectionKeyfiles, options.ProtectionPassword, options.EMVSupportEnabled);
+-			else
+-				newOptions.ProtectionPassword.reset();
+-			if (newOptions.ProtectionKeyfiles)
+-				newOptions.ProtectionKeyfiles->clear();
+-
+-			try
+-			{
+-				if (useCachedPasswords)
+-				{
+-					finally_do_arg (MountOptions*, &options, { if (finally_arg->Password) finally_arg->Password.reset(); });
+-
+-					PasswordIncorrect passwordException;
+-					foreach (shared_ptr <VolumePassword> password, VolumePasswordCache::GetPasswords())
+-					{
+-						try
+-						{
+-							newOptions.Password = password;
+-							mountedVolume = CoreService::RequestMountVolume (newOptions);
+-							break;
+-						}
+-						catch (ProtectionPasswordIncorrect&)
+-						{
+-							// The outer password was accepted; another cached password cannot
+-							// correct the hidden-volume protection credentials.
+-							throw;
+-						}
+-						catch (ProtectionPasswordKeyfilesIncorrect&)
+-						{
+-							throw;
+-						}
+-						catch (PasswordIncorrect &e)
+-						{
+-							passwordException = e;
+-						}
+-					}
+-
+-					if (!mountedVolume)
+-						passwordException.Throw();
+-				}
+-				else
+-				{
+-					mountedVolume = CoreService::RequestMountVolume (newOptions);
+-				}
+-			}
+-			catch (ProtectionPasswordIncorrect &e)
+-			{
+-				if (options.ProtectionKeyfiles && !options.ProtectionKeyfiles->empty())
+-					throw ProtectionPasswordKeyfilesIncorrect (e.what());
+-				throw;
+-			}
+-			catch (ProtectionPasswordKeyfilesIncorrect&)
+-			{
+-				throw;
+-			}
+-			catch (PasswordIncorrect &e)
+-			{
+-				if (options.Keyfiles && !options.Keyfiles->empty())
+-					throw PasswordKeyfilesIncorrect (e.what());
+-				throw;
+-			}
+-
+-			if (!useCachedPasswords && options.CachePassword
+-				&& ((options.Password && !options.Password->IsEmpty()) || (options.Keyfiles && !options.Keyfiles->empty())))
+-			{
+-				VolumePasswordCache::Store (*newOptions.Password);
+-			}
+-
++			auto mountedVolume = SessionMount::Mount (options);
+ 			VolumeEventArgs eventArgs (mountedVolume);
+ 			T::VolumeMountedEvent.Raise (eventArgs);
+ 
+--- a/src/Core/Unix/CoreUnix.cpp
++++ b/src/Core/Unix/CoreUnix.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -11,6 +12,7 @@
+ */
+ 
+ #include "CoreUnix.h"
++#include "Linux/SessionMount.h"
+ #include "Common/Tcdefs.h"
+ #include <errno.h>
+ #include <iostream>
+@@ -672,115 +674,7 @@
+ 
+ 	VolumeDiscoveryResult CoreUnix::GetMountedVolumesWithStatus (const VolumePath &volumePath) const
+ 	{
+-		VolumeDiscoveryResult result;
+-		VolumeInfoList &volumes = result.Volumes;
+-
+-		foreach_ref (const MountedFilesystem &mf, GetMountedFilesystems ())
+-		{
+-#ifdef TC_MACOSX
+-			if (!mf.IsAuxiliaryMountCandidate (GetFuseMountDirPrefix(), getuid(), GetRealUserId()))
+-#else
+-			if (string (mf.MountPoint).find (GetFuseMountDirPrefix()) == string::npos)
+-#endif
+-				continue;
+-
+-#if defined(TC_MACOSX) && defined(VC_MACOSX_FUSET)
+-			// Elevated SMB mounts have a root mount-table owner. Their private
+-			// parent identifies the user; an inaccessible foreign mount is not
+-			// an unresolved mount of the current user.
+-			if (IsOtherUsersFuseTAuxiliaryMount (mf, getuid(), GetRealUserId()))
+-				continue;
+-#endif
+-
+-			shared_ptr <VolumeInfo> mountedVol;
+-			// Introduce a retry mechanism with a timeout for control file access.
+-			// The list is already filtered to VeraCrypt auxiliary mounts; in
+-			// FUSE-T builds, the mount table device name varies by backend.
+-#ifdef VC_MACOSX_FUSET
+-			int controlFileRetries = volumePath.IsEmpty() ? 1 : 10; // Up to 10 attempts with 500ms sleeps for specific volume lookups
+-			string controlFileError;
+-			while (!mountedVol && (controlFileRetries-- > 0))
+-#endif
+-			{
+-				try 
+-				{
+-					mountedVol = ReadAuxiliaryVolumeInfo (mf.MountPoint);
+-				}
+-				catch (const std::exception& e)
+-				{
+-#ifdef VC_MACOSX_FUSET
+-					controlFileError = StringConverter::ToSingle (StringConverter::ToExceptionString (e));
+-					if (controlFileRetries > 0)
+-					{
+-						// FUSE-T's SMB backend can briefly expose the auxiliary mount
+-						// before the control file is readable and deserializable.
+-						Thread::Sleep (500);
+-					}
+-#else
+-					(void) e;
+-#endif
+-				}
+-#ifdef VC_MACOSX_FUSET
+-				catch (...)
+-				{
+-					controlFileError = "unknown exception";
+-					if (controlFileRetries > 0)
+-					{
+-						// FUSE-T's SMB backend can briefly expose the auxiliary mount
+-						// before the control file is readable and deserializable.
+-						Thread::Sleep (500);
+-					}
+-				}
+-#endif
+-			}
+-
+-			if (!mountedVol)
+-			{
+-#ifdef VC_MACOSX_FUSET
+-				if (!volumePath.IsEmpty())
+-				{
+-					stringstream logMessage;
+-					logMessage << "Failed to read VeraCrypt auxiliary mount control file after retries: "
+-						<< string (mf.MountPoint) << FuseService::GetControlPath();
+-					if (!controlFileError.empty())
+-						logMessage << ": " << controlFileError;
+-					SystemLog::WriteError (logMessage.str());
+-				}
+-#endif
+-#ifdef TC_MACOSX
+-				result.UnresolvedMounts.push_back (mf.MountPoint);
+-#endif
+-				continue;
+-			}
+-
+-			if (!volumePath.IsEmpty() && wstring (mountedVol->Path).compare (volumePath) != 0)
+-				continue;
+-
+-			mountedVol->AuxMountPoint = mf.MountPoint;
+-
+-#ifndef TC_MACOSX
+-			// Recorded devices may have been released and reused since
+-			UpdateMountedVolumeInfo (mountedVol);
+-
+-			if (mountedVol->MountPoint.IsEmpty() && !mountedVol->VirtualDevice.IsEmpty())
+-			{
+-				MountedFilesystemList mpl = GetMountedFilesystems (mountedVol->VirtualDevice);
+-
+-				if (mpl.size() > 0)
+-					mountedVol->MountPoint = mpl.front()->MountPoint;
+-			}
+-#endif
+-
+-			volumes.push_back (mountedVol);
+-
+-			if (!volumePath.IsEmpty())
+-				break;
+-		}
+-
+-#ifdef TC_MACOSX
+-		UpdateMountedVolumesInfo (volumes);
+-#endif
+-		return result;
++		return SessionMount::Discover (volumePath);
+ 	}
+ 
+ #ifdef TC_MACOSX
+--- a/src/Main/Application.cpp
++++ b/src/Main/Application.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -118,7 +119,7 @@
+ 				{
+ 					//wcerr << L"Creating config dir »" << *configDirC << L"« ..." << endl;
+ 					throw_sys_sub_if(
+-						!wxMkdir(*configDirC, wxS_IRUSR | wxS_IWUSR | wxS_IXUSR),
++						!wxFileName::Mkdir(*configDirC, 0700, wxPATH_MKDIR_FULL),
+ 						configDirC->ToStdWstring());
+ 				}
+ 				configDirExists = true;
+--- a/src/Main/Application.h
++++ b/src/Main/Application.h
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -28,7 +29,7 @@
+ 		static DirectoryPath GetExecutableDirectory ();
+ 		static FilePath GetExecutablePath ();
+ 		static int GetExitCode () { return ExitCode; }
+-		static wstring GetName () { return L"VeraCrypt"; }
++		static wstring GetName () { return L"HC Desk"; }
+ 		static UserInterface *GetUserInterface () { return mUserInterface; }
+ 		static UserInterfaceType::Enum GetUserInterfaceType () { return mUserInterfaceType; }
+ 		static void Initialize (UserInterfaceType::Enum type);
+--- a/src/Main/Forms/AboutDialog.cpp
++++ b/src/Main/Forms/AboutDialog.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -32,8 +33,9 @@
+ 		versionStr += L" (FUSE-T build)";
+ #endif
+ 		VersionStaticText->SetLabel (Application::GetName() + L" " + versionStr);
+-		CopyrightStaticText->SetLabel (TC_STR_RELEASED_BY);
+-		WebsiteHyperlink->SetLabel (L"amcrypto.jp");
++		CopyrightStaticText->SetLabel (L"HC Desk 1.0 Beta, based on VeraCrypt 1.26.31\nTrueCrypt License 3.0 and Apache 2.0\n/usr/share/licenses/hcdesk/License.txt");
++		WebsiteHyperlink->SetLabel (L"Based on TrueCrypt, freely available at http://www.truecrypt.org/");
++		WebsiteHyperlink->SetURL (L"http://www.truecrypt.org/");
+ 
+ 		CreditsTextCtrl->SetMinSize (wxSize (
+ 			Gui->GetCharWidth (CreditsTextCtrl) * 70,
+@@ -74,11 +76,11 @@
+ 			L"Copyright \xA9 2013-2019 Stephan Mueller <smueller@chronox.de>\n"
+ 			L"Copyright \xA9 1999-2023 Igor Pavlov\n\n"
+ 
+-			L"\nThis software as a whole:\n"
++			L"\nOriginal software:\n"
+ 			L"Copyright \xA9 2026 AM Crypto. All rights reserved.\n\n"
+ 
+ 			L"This software uses wxWidgets library, which is copyright \xA9 1998-2011 Julian Smart, Robert Roebling et al.\n\n"
+ 
+-			L"An AM Crypto Release");
++			L"HC Desk — independent Linux build");
+ 	}
+ }
+--- a/src/Main/Forms/Forms.cpp
++++ b/src/Main/Forms/Forms.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ ///////////////////////////////////////////////////////////////////////////
+ // C++ code generated with wxFormBuilder (version 3.10.1-0-g8feb16b3)
+ // http://www.wxformbuilder.org/
+@@ -30,6 +31,7 @@
+ 	wxMenuItem* AutoMountDevicesMenuItem;
+ 	AutoMountDevicesMenuItem = new wxMenuItem( VolumesMenu, wxID_ANY, wxString( _("IDM_MOUNTALL") ) , wxEmptyString, wxITEM_NORMAL );
+ 	VolumesMenu->Append( AutoMountDevicesMenuItem );
++	AutoMountDevicesMenuItem->Enable (false);
+ 
+ 	VolumesMenu->AppendSeparator();
+ 
+--- a/src/Main/Forms/MainFrame.cpp
++++ b/src/Main/Forms/MainFrame.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -446,6 +447,13 @@
+ 		VolumeToolsButton->SetMinSize (size);
+ 		size = wxSize (-1, 38);
+ 		VolumeButton->SetMinSize (size);
++        SelectDeviceButton->Disable();
++        MountAllDevicesButton->Disable();
++        MainMenuBar->EnableTop (1, false);
++        VolumeToolsButton->Disable();
++        VolumeStaticBoxSizer->GetStaticBox()->SetLabel (LangString.GetPreferredLang() == "ru"
++            ? wxString::FromUTF8("Только обычные тома. Не открывайте контейнеры со скрытым томом.")
++            : wxString::FromUTF8("Normal volumes only. Never open an outer volume containing a hidden volume."));
+ #endif
+ 		Fit();
+ 		Layout();
+@@ -1728,7 +1736,7 @@
+ 		{
+ #ifndef TC_MACOSX
+ #ifndef HAVE_INDICATORS
+-			mTaskBarIcon->SetIcon (Resources::GetVeraCryptIcon(), L"VeraCrypt");
++			mTaskBarIcon->SetIcon (Resources::GetVeraCryptIcon(), L"HC Desk");
+ #endif
+ #endif
+ #ifdef HAVE_INDICATORS
+--- a/src/Main/Forms/MountOptionsDialog.cpp
++++ b/src/Main/Forms/MountOptionsDialog.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -112,7 +113,7 @@
+ 		GraphicUserInterface::InstallPasswordEntryCustomKeyboardShortcuts (this);
+ #endif
+ 
+-		PasswordPanel = new VolumePasswordPanel (this, &options, options.Password, options.Keyfiles, !disableMountOptions, true, true, false, true, true);
++		PasswordPanel = new VolumePasswordPanel (this, &options, options.Password, options.Keyfiles, false, true, false, false, false, true);
+ 		PasswordPanel->SetCacheCheckBoxValidator (wxGenericValidator (&Options.CachePassword));
+ 
+ 		PasswordSizer->Add (PasswordPanel, 1, wxALL | wxEXPAND);
+@@ -311,7 +312,11 @@
+ 		}
+ 		RemovableCheckBox->Show (false);
+ #endif
+-		ProtectionSizer->Show (!ReadOnlyCheckBox->IsChecked());
++		ProtectionSizer->Show (false);
++        FilesystemSizer->Show (false);
++        NoFilesystemCheckBox->Hide();
++        PartitionInSystemEncryptionScopeCheckBox->Hide();
++        BackupHeaderCheckBox->Hide();
+ 		ProtectionPasswordPanel->Show (!ReadOnlyCheckBox->IsChecked() && ProtectionCheckBox->IsChecked());
+ 
+ 		Fit();
+--- a/src/Main/Forms/VolumePasswordPanel.cpp
++++ b/src/Main/Forms/VolumePasswordPanel.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -61,7 +62,7 @@
+ 		DisplayPasswordCheckBox->Show (enablePassword);
+ 
+ 
+-		EnablePimEntry = enablePassword && (!enableConfirmation || (enablePkcs5Prf && !isMountPassword));
++		EnablePimEntry = !isMountPassword && enablePassword && (!enableConfirmation || (enablePkcs5Prf && !isMountPassword));
+ 		PimCheckBox->Show (EnablePimEntry);
+ 		VolumePimStaticText->Show (false);
+ 		VolumePimTextCtrl->SetMaxLength (MAX_PIM_DIGITS);
+--- a/src/Main/Forms/VolumePropertiesDialog.cpp
++++ b/src/Main/Forms/VolumePropertiesDialog.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -49,6 +50,7 @@
+ 
+ 		AppendToList ("HIDDEN_VOL_PROTECTION", protection);
+ 		AppendToList ("ENCRYPTION_ALGORITHM", volumeInfo.EncryptionAlgorithmName);
++		if (volumeInfo.EncryptionAlgorithmKeySize) {
+ 		AppendToList ("KEY_SIZE", StringFormatter (L"{0} {1}", volumeInfo.EncryptionAlgorithmKeySize * 8, LangString ["BITS"]));
+ 
+ 		if (volumeInfo.EncryptionModeName == L"XTS")
+@@ -75,15 +77,7 @@
+ 		AppendToList ("VOLUME_FORMAT_VERSION", StringConverter::ToWide (volumeInfo.MinRequiredProgramVersion < 0x10b ? 1 : 2));
+ 		AppendToList ("BACKUP_HEADER", LangString[volumeInfo.MinRequiredProgramVersion >= 0x10b ? "UISTR_YES" : "UISTR_NO"]);
+ 
+-#ifdef TC_LINUX
+-		if (string (volumeInfo.VirtualDevice).find ("/dev/mapper/veracrypt") != 0)
+-		{
+-#endif
+-		AppendToList ("TOTAL_DATA_READ", Gui->SizeToString (volumeInfo.TotalDataRead));
+-		AppendToList ("TOTAL_DATA_WRITTEN", Gui->SizeToString (volumeInfo.TotalDataWritten));
+-#ifdef TC_LINUX
+ 		}
+-#endif
+ 
+ 		Layout();
+ 		Fit();
+--- a/src/Main/GraphicUserInterface.cpp
++++ b/src/Main/GraphicUserInterface.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -1118,7 +1119,7 @@
+ 				}
+ 				catch (PasswordIncorrect &e)
+ 				{
+-					if (++incorrectPasswordCount > 2 && !options.UseBackupHeaders)
++					if (++incorrectPasswordCount > 2 && !options.UseBackupHeaders && options.Path->IsDevice())
+ 					{
+ 						// Try to mount the volume using the backup header
+ 						options.UseBackupHeaders = true;
+--- a/src/Main/Main.make
++++ b/src/Main/Main.make
+@@ -1,3 +1,4 @@
++# HC Desk: replace upstream bitmaps with the HC Desk icon.
+ #
+ # Derived from source code of TrueCrypt 7.1a, which is
+ # Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -72,14 +73,6 @@
+ RESOURCES :=
+ RESOURCES += ../License.txt.h
+ RESOURCES += ../Common/Language.xml.h
+-ifndef TC_NO_GUI
+-RESOURCES += ../Common/Textual_logo_96dpi.bmp.h
+-RESOURCES += ../Format/VeraCrypt_Wizard.bmp.h
+-RESOURCES += ../Mount/Drive_icon_96dpi.bmp.h
+-RESOURCES += ../Mount/Drive_icon_mask_96dpi.bmp.h
+-RESOURCES += ../Mount/Logo_96dpi.bmp.h
+-endif
+-
+ CXXFLAGS += -I$(BASE_DIR)/Main
+ 
+ 
+--- a/src/Main/Resources.cpp
++++ b/src/Main/Resources.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -13,6 +14,8 @@
+ #include "System.h"
+ #include "Platform/Platform.h"
+ #include "Resources.h"
++#include <wx/artprov.h>
++#include <wx/imagpng.h>
+ 
+ #ifdef TC_WINDOWS
+ #include "Main/resource.h"
+@@ -66,13 +69,13 @@
+ #if defined (TC_MACOSX)
+ 		string filenamePrefix = StringConverter::ToSingle (Application::GetExecutableDirectory()) + "/../Resources/languages/Language.";
+ #else
+-		string filenamePrefix("/usr/share/veracrypt/languages/Language.");
++		string filenamePrefix("/usr/share/hcdesk/languages/Language.");
+ #if defined(TC_LINUX)
+ 		if (Process::IsRunningUnderAppImage (StringConverter::ToSingle (wstring (Application::GetExecutablePath()))))
+ 		{
+ 			const char* appDirEnv = getenv ("APPDIR");
+ 			if (appDirEnv)
+-				filenamePrefix = string (appDirEnv) + "/usr/share/veracrypt/languages/Language.";
++				filenamePrefix = string (appDirEnv) + "/usr/share/hcdesk/languages/Language.";
+ 		}
+ #endif
+ #endif
+@@ -201,108 +204,34 @@
+ 
+ #ifndef TC_NO_GUI
+ 
+-	wxBitmap Resources::GetDriveIconBitmap ()
+-	{
+-#ifdef TC_WINDOWS
+-		return wxBitmap (L"IDB_DRIVE_ICON", wxBITMAP_TYPE_BMP_RESOURCE).ConvertToImage().Resize (wxSize (16, 12), wxPoint (0, 0));
+-#else
+-		static const uint8 DriveIcon[] =
+-		{
+-#			include "Mount/Drive_icon_96dpi.bmp.h"
+-		};
+-
+-		wxMemoryInputStream stream (DriveIcon, sizeof (DriveIcon));
+-		return wxBitmap (wxImage (stream).Resize (wxSize (16, 12), wxPoint (0, 0)));
+-#endif
+-	}
+-
+-	wxBitmap Resources::GetDriveIconMaskBitmap ()
+-	{
+-#ifdef TC_WINDOWS
+-		wxImage image = wxBitmap (L"IDB_DRIVE_ICON_MASK", wxBITMAP_TYPE_BMP_RESOURCE).ConvertToImage().Resize (wxSize (16, 12), wxPoint (0, 0));
+-		return wxBitmap (image.ConvertToMono (0, 0, 0), 1);
+-#else
+-		static const uint8 DriveIconMask[] =
+-		{
+-#			include "Mount/Drive_icon_mask_96dpi.bmp.h"
+-		};
+-
+-		wxMemoryInputStream stream (DriveIconMask, sizeof (DriveIconMask));
+-		wxImage image (stream);
+-		image.Resize (wxSize (16, 12), wxPoint (0, 0));
+-
+-#	if defined  __WXGTK__ || defined TC_MACOSX
+-		return wxBitmap (image.ConvertToMono (0, 0, 0), 1);
+-#	else
+-		return wxBitmap (image);
+-#	endif
+-#endif
+-	}
+-
+-
+-	wxBitmap Resources::GetLogoBitmap ()
+-	{
+-#ifdef TC_WINDOWS
+-		return wxBitmap (L"IDB_LOGO", wxBITMAP_TYPE_BMP_RESOURCE);
+-#else
+-		static const uint8 Logo[] =
+-		{
+-#			include "Mount/Logo_96dpi.bmp.h"
+-		};
+-
+-		wxMemoryInputStream stream (Logo, sizeof (Logo));
+-		return wxBitmap (wxImage (stream));
+-#endif
+-	}
+-
+-	wxBitmap Resources::GetTextualLogoBitmap ()
+-	{
+-#ifdef TC_WINDOWS
+-		return wxBitmap (L"IDB_TEXTUAL_LOGO", wxBITMAP_TYPE_BMP_RESOURCE);
+-#else
+-		static const uint8 Logo[] =
+-		{
+-#			include "Common/Textual_logo_96dpi.bmp.h"
+-		};
+-
+-		wxMemoryInputStream stream (Logo, sizeof (Logo));
+-		return wxBitmap (wxImage (stream));
+-#endif
+-	}
+-
+-	wxIcon Resources::GetVeraCryptIcon ()
+-	{
+-#ifdef TC_WINDOWS
+-		return wxIcon (L"IDI_TRUECRYPT_ICON", wxBITMAP_TYPE_ICO_RESOURCE, 16, 16);
+-#else
+-#		include "Resources/Icons/VeraCrypt-256x256.xpm"
+-		return wxIcon (VeraCryptIcon256x256);
+-#endif
+-	}
+-
+-	wxBitmap Resources::GetVolumeCreationWizardBitmap (int height)
+-	{
+-#ifdef TC_WINDOWS
+-		return wxBitmap (L"IDB_VOLUME_WIZARD_BITMAP", wxBITMAP_TYPE_BMP_RESOURCE);
+-#else
+-		static const uint8 VolumeWizardIcon[] =
+-		{
+-#			include "Format/VeraCrypt_Wizard.bmp.h"
+-		};
+-
+-		wxMemoryInputStream stream (VolumeWizardIcon, sizeof (VolumeWizardIcon));
+-
+-		wxImage image (stream);
+-		if (height != -1)
+-		{
+-			double scaleFactor = double (height) / double (image.GetHeight());
+-			image.Rescale (int (image.GetWidth() * scaleFactor), int (image.GetHeight() * scaleFactor), wxIMAGE_QUALITY_HIGH);
+-		}
+-
+-		return wxBitmap (image);
+-#endif
+-	}
+-
++    static wxBitmap DeskArt(const wxArtID &id, int w, int h)
++    {
++        wxBitmap b=wxArtProvider::GetBitmap(id,wxART_OTHER,wxSize(w,h));
++        if (!b.IsOk()) return wxBitmap(w,h);
++        return wxBitmap(b.ConvertToImage().Scale(w,h,wxIMAGE_QUALITY_HIGH));
++    }
++    wxBitmap Resources::GetDriveIconBitmap () { return DeskArt(wxART_HARDDISK,16,12); }
++    wxBitmap Resources::GetDriveIconMaskBitmap () { return wxNullBitmap; }
++    static wxBitmap DeskLogo(int size)
++    {
++        static const unsigned char bytes[] = {
++#include "hcdesk.png.h"
++        };
++        wxMemoryInputStream input(bytes, sizeof(bytes));
++        wxImage image;
++        wxPNGHandler decoder;
++        if (!decoder.LoadFile(&image, input, false))
++            return DeskArt(wxART_FOLDER, size, size);
++        return wxBitmap(image.Scale(size, size, wxIMAGE_QUALITY_HIGH));
++    }
++    wxBitmap Resources::GetLogoBitmap () { return DeskLogo(64); }
++    wxBitmap Resources::GetTextualLogoBitmap () { return GetLogoBitmap(); }
++    wxIcon Resources::GetVeraCryptIcon () {
++        wxIcon icon;
++        icon.CopyFromBitmap(DeskLogo(48));
++        return icon;
++    }
++    wxBitmap Resources::GetVolumeCreationWizardBitmap (int) { return GetLogoBitmap(); }
+ #endif // !TC_NO_GUI
+ 
+ }
+--- a/src/Main/Unix/Main.cpp
++++ b/src/Main/Unix/Main.cpp
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -32,6 +33,7 @@
+ int main (int argc, char **argv)
+ {
+ #ifdef TC_LINUX
++	if (geteuid() == 0 || getuid() != geteuid()) { fputs("Run as a regular user.\n", stderr); return 1; }
+ 	// The requester helper must never initialize a core service or handle secrets.
+ 	if (argc > 1 && strcmp (argv[1], TC_REQUESTER_HELPER_CMDLINE_OPTION) == 0)
+ 		return argc == 3 ? File::RunRequesterHelperService (argv[2]) : 1;
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -1,3 +1,4 @@
++# HC Desk: modified for unprivileged user sessions on Linux.
+ #
+ # Derived from source code of TrueCrypt 7.1a, which is
+ # Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -591,6 +592,8 @@
+ 
+ #------ Common configuration ------
+ 
++C_CXX_FLAGS += $(shell $(PKG_CONFIG) --cflags gio-unix-2.0)
++LFLAGS += $(shell $(PKG_CONFIG) --libs gio-2.0) -Wl,-z,relro,-z,now
+ CFLAGS := $(C_CXX_FLAGS) $(CFLAGS) $(TC_EXTRA_CFLAGS)
+ CXXFLAGS := $(C_CXX_FLAGS) $(CXXFLAGS) $(TC_EXTRA_CXXFLAGS)
+ LFLAGS := $(LFLAGS) $(TC_EXTRA_LFLAGS)
+--- a/src/Volume/VolumeInfo.h
++++ b/src/Volume/VolumeInfo.h
+@@ -1,3 +1,4 @@
++// HC Desk: modified for unprivileged user sessions on Linux.
+ /*
+  Derived from source code of TrueCrypt 7.1a, which is
+  Copyright (c) 2008-2012 TrueCrypt Developers Association and which is governed
+@@ -36,7 +37,13 @@
+ 	class VolumeInfo : public Serializable
+ 	{
+ 	public:
+-		VolumeInfo () : Discovery (DiscoveryUnknown), RequesterBacked (false) { }
++		VolumeInfo () : Discovery (DiscoveryUnknown), RequesterBacked (false),
++            EncryptionAlgorithmBlockSize (0), EncryptionAlgorithmKeySize (0), EncryptionAlgorithmMinBlockSize (0),
++            HeaderCreationTime (0), HiddenVolumeProtectionTriggered (false), MinRequiredProgramVersion (0),
++            Pkcs5IterationCount (0), ProgramVersion (0), Protection (VolumeProtection::None),
++            SerialInstanceNumber (0), Size (0), SlotNumber (0), SystemEncryption (false), TopWriteOffset (0),
++            TotalDataRead (0), TotalDataWritten (0), Type (VolumeType::Unknown), VolumeCreationTime (0),
++            Pim (0), MasterKeyVulnerable (false) { }
+ 		virtual ~VolumeInfo () { }
+ 
+ 		TC_SERIALIZABLE (VolumeInfo);

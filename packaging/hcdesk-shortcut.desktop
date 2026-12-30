@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=HC Desk desktop shortcut
+Name[ru]=Ярлык «Контейнеры (HC Desk)»
+Exec=/usr/libexec/hcdesk-shortcut
+TryExec=/usr/libexec/hcdesk-shortcut
+NoDisplay=true
+Terminal=false
+StartupNotify=false
